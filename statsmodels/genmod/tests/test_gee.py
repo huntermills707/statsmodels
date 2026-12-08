@@ -34,6 +34,7 @@ from statsmodels.genmod import cov_struct, families
 import statsmodels.genmod.generalized_estimating_equations as gee
 from statsmodels.iolib.summary import Summary
 import statsmodels.regression.linear_model as lm
+from statsmodels.tools.numdiff import approx_fprime
 from statsmodels.tools.sm_exceptions import (
     ConvergenceWarning,
     DomainWarning,
@@ -79,6 +80,40 @@ def check_wrapper(results):
     assert_(isinstance(results._results.fittedvalues, np.ndarray))
     assert_(isinstance(results._results.resid, np.ndarray))
     assert_(isinstance(results._results.centered_resid, np.ndarray))
+
+
+def test_nominal_mean_deriv():
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    model = gee.NominalGEE(endog, exog, groups)
+    params = np.linspace(-0.5, 0.5, model.exog.shape[1])
+
+    def mean(p):
+        return model.family.fitted(np.dot(model.exog, p))
+
+    expected = approx_fprime(params, mean, centered=True)
+    deriv = model.mean_deriv(model.exog, np.dot(model.exog, params))
+    # approx_fprime is accurate to about 1e-10; entries of the expanded
+    # design that are structurally zero have a zero derivative.
+    assert_allclose(deriv, expected, rtol=1e-6, atol=1e-9)
+
+
+def test_nominal_matches_mnlogit():
+    # With the default NominalIndependence working covariance the estimating
+    # equations are the multinomial logit score equations, and the robust
+    # covariance is the cluster-robust covariance of MNLogit without the
+    # small-sample correction.
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    result = gee.NominalGEE(endog, exog, groups).fit()
+
+    # MNLogit uses the smallest value as reference, NominalGEE the largest.
+    endog_mnl = (endog + 1) % 3
+    res_mnl = discrete.MNLogit(endog_mnl, exog).fit(
+        disp=False,
+        cov_type="cluster",
+        cov_kwds={"groups": groups, "use_correction": False},
+    )
+    assert_allclose(result.params, res_mnl.params.T.ravel(), rtol=1e-8)
+    assert_allclose(result.cov_params(), res_mnl.cov_params(), rtol=1e-6)
 
 
 class TestGEE:
@@ -1124,9 +1159,9 @@ class TestGEE:
         mod1 = gee.NominalGEE(endog, exog, groups, cov_struct=va)
         rslt1 = mod1.fit()
 
-        # Regression test
-        cf1 = np.r_[0.450009, 0.451959, -0.918825, -0.468266]
-        se1 = np.r_[0.08915936, 0.07005046, 0.12198139, 0.08281258]
+        # Regression test, values from statsmodels after the mean_deriv fix
+        cf1 = np.r_[0.44944752, 0.45569985, -0.92007064, -0.46766728]
+        se1 = np.r_[0.09801821, 0.07718842, 0.13229421, 0.08544553]
         assert_allclose(rslt1.params, cf1, rtol=1e-5, atol=1e-5)
         assert_allclose(rslt1.standard_errors(), se1, rtol=1e-5, atol=1e-5)
 
@@ -1135,9 +1170,9 @@ class TestGEE:
         mod2 = gee.NominalGEE(endog, exog, groups, cov_struct=va)
         rslt2 = mod2.fit(start_params=rslt1.params)
 
-        # Regression test
-        cf2 = np.r_[0.455365, 0.415334, -0.916589, -0.502116]
-        se2 = np.r_[0.08803614, 0.06628179, 0.12259726, 0.08411064]
+        # Regression test, values from statsmodels after the mean_deriv fix
+        cf2 = np.r_[0.45448248, 0.41945568, -0.92008924, -0.50485758]
+        se2 = np.r_[0.09632274, 0.07433944, 0.13264646, 0.0911768]
         assert_allclose(rslt2.params, cf2, rtol=1e-5, atol=1e-5)
         assert_allclose(rslt2.standard_errors(), se2, rtol=1e-5, atol=1e-5)
 

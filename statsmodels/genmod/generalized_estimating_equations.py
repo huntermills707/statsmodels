@@ -3295,8 +3295,11 @@ class NominalGEE(GEE):
         # expval' / denom.
         dmat = mprob[:, None] * exog
 
-        # Second term of the derivative: -expval * denom' / denom^2
+        # Second term of the derivative: -expval * denom' / denom^2.
+        # denom' sums over all indicators of the same observation.
         ddenom = expval[:, None] * exog
+        ddenom = ddenom.reshape(-1, self.ncut, exog.shape[1]).sum(1)
+        ddenom = np.repeat(ddenom, self.ncut, axis=0)
         dmat -= mprob[:, None] * ddenom / denom[:, None]
 
         return dmat
