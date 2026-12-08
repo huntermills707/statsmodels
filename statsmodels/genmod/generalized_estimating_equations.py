@@ -2910,6 +2910,9 @@ class OrdinalGEE(GEE):
             dep_data,
             constraint,
         )
+        if kwargs.get("model_spec") is not None:
+            self.model_spec = kwargs["model_spec"]
+        _drop_missing_orig(self, len(self.endog_values) - 1)
 
     def setup_ordinal(self, endog, exog, groups, time, offset):
         """
@@ -2981,6 +2984,137 @@ class OrdinalGEE(GEE):
 
         return endog_out, exog_out, groups_out, time_out, offset_out
 
+    def predict(self, params, exog=None, exposure=None, offset=None, which="mean"):
+        """
+        Return predicted category probabilities or linear predictors.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters of an ordinal GEE model: one intercept for each of the
+            ``ncat - 1`` cut points, followed by the covariate coefficients.
+        exog : array_like, optional
+            Design matrix in the original ``(nobs, k)`` form used to fit the
+            model. If None, the original design matrix is used.
+        exposure : array_like, optional
+            Not supported; accepted only for signature compatibility with
+            ``GLM.predict``. Passing a non-None value raises ``ValueError``.
+        offset : array_like, optional
+            Offset values. If None and ``exog`` is None, the model offset is
+            used. If None and ``exog`` is provided, zero is used.
+        which : {"mean", "linear"}, optional
+            The statistic to predict. The default is "mean". "mean" returns
+            category probabilities with shape ``(nobs, ncat)``. "linear"
+            returns the linear predictor for each cut point, with shape
+            ``(nobs, ncat - 1)``.
+
+        Returns
+        -------
+        ndarray
+            Predicted category probabilities or linear predictors.
+
+        Warns
+        -----
+        ValueWarning
+            If non-monotone thresholds produce negative category
+            probabilities.
+
+        Notes
+        -----
+        Probability columns are ordered by ``endog_values``. For cut point
+        :math:`c_j`, the model is
+
+        .. math::
+
+            P(Y > c_j \\mid x) = F(a_j + x^\\prime\\beta + \\text{offset}),
+
+        where :math:`F` is the inverse link of the binomial family. The
+        probability of each category is the difference of consecutive
+        cumulative probabilities. The intercepts :math:`a_j` are estimated
+        without an ordering constraint, so a degenerate fit can produce
+        negative probabilities.
+
+        ``OrderedModel``, R's ``MASS::polr`` and Stata's ``ologit`` use
+        :math:`P(Y \\le c_j \\mid x) = F(\\zeta_j - x^\\prime\\beta)`. With a
+        symmetric link such as logit or probit, the slopes have the same
+        sign in both forms and :math:`a_j = -\\zeta_j`.
+
+        Any ``offset`` provided here takes precedence over the model offset.
+        If ``exog`` is provided, the model offset is ignored.
+
+        .. versionadded:: 0.16.0
+        """
+        which = string_like(which, "which", options=("mean", "linear"), lower=False)
+        if exposure is not None:
+            raise ValueError("exposure is not supported for OrdinalGEE")
+        if exog is None:
+            exog = self.exog_orig
+            if offset is None:
+                offset = self.offset_orig
+
+        exog = array_like(exog, "exog", ndim=2)
+        ncut = len(self.endog_values) - 1
+        params = array_like(
+            params, "params", ndim=1, shape=(ncut + exog.shape[1],)
+        )
+        offset = array_like(offset, "offset", maxdim=1, mindim=0, optional=True)
+
+        thresholds = params[:ncut]
+        slopes = params[ncut:]
+        lin_pred = np.dot(exog, slopes)[:, None] + thresholds[None, :]
+        if offset is not None:
+            if offset.ndim == 1:
+                if len(offset) != len(exog):
+                    raise ValueError("offset must have one value per observation")
+                offset = offset[:, None]
+            lin_pred = lin_pred + offset
+
+        if which == "linear":
+            return lin_pred
+
+        surv = self.family.link.inverse(lin_pred)
+        surv = np.concatenate(
+            (np.ones((len(surv), 1)), surv, np.zeros((len(surv), 1))), axis=1
+        )
+        probs = -np.diff(surv, axis=1)
+        if np.any(probs < -1e-10):
+            warnings.warn(
+                "Some predicted probabilities are negative because the "
+                "OrdinalGEE thresholds are not monotone",
+                ValueWarning,
+                stacklevel=2,
+            )
+        return probs
+
+    def get_distribution(self, *args, **kwargs):
+        """
+        Not implemented for OrdinalGEE.
+
+        Parameters
+        ----------
+        *args
+            Ignored.
+        **kwargs
+            Ignored.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. A scipy distribution for a binary response cannot
+            represent the category probabilities returned by ``predict``.
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           Raises ``NotImplementedError``. The method inherited from ``GLM``
+           does not apply to an ordinal response.
+        """
+        raise NotImplementedError("get_distribution is not defined for OrdinalGEE")
+
+    def _results_classes(self):
+        return OrdinalGEEResults, OrdinalGEEResultsWrapper
+
     def _starting_params(self):
         exposure = getattr(self, "exposure", None)
         model = GEE(
@@ -3042,6 +3176,63 @@ class OrdinalGEEResults(GEEResults):
         "This class summarizes the fit of a marginal regression model "
         "for an ordinal response using GEE.\n" + _gee_results_doc
     )
+
+    def get_distribution(self, *args, **kwargs):
+        """
+        Not implemented for OrdinalGEE.
+
+        Parameters
+        ----------
+        *args
+            Ignored.
+        **kwargs
+            Ignored.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. A scipy distribution for a binary response cannot
+            represent the category probabilities returned by ``predict``.
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           Raises ``NotImplementedError``. The method inherited from ``GLM``
+           does not apply to an ordinal response.
+        """
+        raise NotImplementedError("get_distribution is not defined for OrdinalGEE")
+
+    def get_prediction(self, *args, **kwargs):
+        """
+        Not implemented for OrdinalGEE.
+
+        Use ``predict`` for the predicted category probabilities.
+
+        Parameters
+        ----------
+        *args
+            Ignored.
+        **kwargs
+            Ignored.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. Standard errors for the category probabilities are not
+            available.
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           Raises ``NotImplementedError``. The method inherited from ``GLM``
+           returned predictions on the expanded indicator scale.
+        """
+        raise NotImplementedError(
+            "get_prediction is not defined for OrdinalGEE, use predict for "
+            "the category probabilities"
+        )
 
     def plot_distribution(self, ax=None, exog_values=None):
         """

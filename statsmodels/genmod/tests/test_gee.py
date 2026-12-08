@@ -32,6 +32,7 @@ from statsmodels import tools
 import statsmodels.discrete.discrete_model as discrete
 from statsmodels.genmod import cov_struct, families
 import statsmodels.genmod.generalized_estimating_equations as gee
+import statsmodels.genmod.generalized_linear_model as sm_glm
 from statsmodels.iolib.summary import Summary
 import statsmodels.regression.linear_model as lm
 from statsmodels.tools.sm_exceptions import (
@@ -39,6 +40,7 @@ from statsmodels.tools.sm_exceptions import (
     DomainWarning,
     SingularMatrixWarning,
     SpecificationWarning,
+    ValueWarning,
 )
 
 
@@ -323,6 +325,316 @@ def test_nominal_unsupported_methods(call):
         endog, exog, groups, cov_struct=cov_struct.Independence()
     ).fit()
     with pytest.raises(NotImplementedError, match="not defined for NominalGEE"):
+        call(result)
+
+
+def test_ordinal_predict():
+    from scipy.special import expit
+
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    model = gee.OrdinalGEE(
+        endog,
+        exog,
+        groups,
+        family=families.Binomial(),
+        cov_struct=cov_struct.GlobalOddsRatio("ordinal"),
+    )
+    result = model.fit()
+
+    probs = result.predict()
+    assert probs.shape == (len(endog), len(model.endog_values))
+    assert_allclose(probs.sum(axis=1), 1, rtol=1e-12, atol=0)
+
+    ncut = len(model.endog_values) - 1
+    params = np.asarray(result.params)
+    linpred = result.predict(which="linear")
+    expected_linpred = np.dot(exog, params[ncut:])[:, None] + params[:ncut]
+    assert_allclose(linpred, expected_linpred, rtol=1e-12, atol=0)
+
+    # Independent cumulative-logit calculation using scipy's logistic CDF.
+    surv = expit(expected_linpred)
+    expected = -np.diff(
+        np.column_stack((np.ones(len(endog)), surv, np.zeros(len(endog)))),
+        axis=1,
+    )
+    assert_allclose(probs, expected, rtol=1e-12, atol=0)
+    assert_allclose(surv.ravel(), result._results.fittedvalues, rtol=1e-12, atol=0)
+
+    # Regression references for the fitted probabilities on the first five rows.
+    expected_probs = np.array(
+        [
+            [0.55110511, 0.23064467, 0.06328116, 0.15496906],
+            [0.32155017, 0.25877266, 0.09762439, 0.32205278],
+            [0.11443507, 0.15935798, 0.09086408, 0.63534288],
+            [0.25766480, 0.24548874, 0.10340514, 0.39344132],
+            [0.00177105, 0.00337864, 0.00266891, 0.99218140],
+        ]
+    )
+    assert_allclose(probs[:5], expected_probs, rtol=1e-6, atol=1e-8)
+
+
+def test_ordinal_predict_offset():
+    from scipy.special import expit
+
+    rng = np.random.default_rng(434)
+    n = 40
+    endog = rng.integers(0, 3, n)
+    exog = rng.normal(size=(n, 2))
+    offset = rng.normal(size=n)
+    model = gee.OrdinalGEE(endog, exog, np.arange(n), offset=offset)
+    result = model.fit()
+
+    new_exog = exog[:5]
+    new_offset = np.array([0.5, -0.5, 1.0, -1.0, 0.0])
+    params = np.asarray(result.params)
+    ncut = len(model.endog_values) - 1
+    linpred = (
+        np.dot(new_exog, params[ncut:])[:, None]
+        + params[:ncut]
+        + new_offset[:, None]
+    )
+    surv = expit(linpred)
+    expected = -np.diff(
+        np.column_stack((np.ones(5), surv, np.zeros(5))), axis=1
+    )
+    predicted = result.predict(exog=new_exog, offset=new_offset)
+    assert_allclose(predicted, expected, rtol=1e-12, atol=0)
+    assert_allclose(
+        result.predict(offset=offset),
+        result.predict(exog=exog, offset=offset),
+        rtol=1e-12,
+        atol=0,
+    )
+
+    without_offset = result.predict(exog=new_exog)
+    assert not np.allclose(without_offset, predicted, rtol=1e-12, atol=0)
+    scalar_offset = result.predict(exog=new_exog, offset=new_offset[0])
+    expected_scalar = result.predict(
+        exog=new_exog, offset=np.full(len(new_exog), new_offset[0])
+    )
+    assert_allclose(scalar_offset, expected_scalar, rtol=1e-12, atol=0)
+
+
+def test_ordinal_predict_formula():
+    rng = np.random.default_rng(434)
+    n = 60
+    data = pd.DataFrame(
+        {
+            "y": rng.integers(0, 3, n),
+            "x1": rng.normal(size=n),
+            "x2": rng.normal(size=n),
+        }
+    )
+    model = gee.OrdinalGEE.from_formula(
+        "y ~ 0 + x1 + x2", np.arange(n), data=data
+    )
+    result = model.fit()
+    new_data = data[["x1", "x2"]].iloc[:5]
+
+    from_formula = result.predict(exog=new_data)
+    from_array = result.predict(exog=np.asarray(new_data), transform=False)
+    assert_allclose(from_formula, from_array, rtol=1e-12, atol=0)
+    assert_allclose(from_formula, result.predict()[:5], rtol=1e-12, atol=0)
+
+
+def test_ordinal_predict_missing_drop():
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    exog_nan = exog.copy()
+    exog_nan[3, 0] = np.nan
+    result = gee.OrdinalGEE(endog, exog_nan, groups, missing="drop").fit()
+
+    keep = np.arange(len(endog)) != 3
+    expected = gee.OrdinalGEE(endog[keep], exog[keep], groups[keep]).fit()
+
+    assert_allclose(result.params, expected.params, rtol=1e-10)
+    assert_allclose(result.resid, expected.resid, rtol=1e-8)
+    assert_allclose(result.predict(), expected.predict(), rtol=1e-8)
+
+
+def test_ordinal_fit_regularized_expanded_scale():
+    # fit_regularized returns a generic GEEResults, whose fitted values must
+    # stay on the expanded indicator scale.
+    from scipy.special import expit
+
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    model = gee.OrdinalGEE(
+        endog, exog, groups, cov_struct=cov_struct.Independence()
+    )
+    result = model.fit_regularized(0.01)
+
+    expected = expit(model.predict(result.params, which="linear")).ravel()
+    assert_allclose(result.fittedvalues, expected, rtol=1e-12)
+    assert_allclose(result.resid, model.endog - expected, rtol=1e-12)
+
+    assert isinstance(result._results, gee.OrdinalGEEResults)
+    with pytest.raises(NotImplementedError, match="not defined for OrdinalGEE"):
+        result.get_distribution()
+
+
+def test_ordinal_score_hessian_expanded_scale():
+    # The inherited GLM score and Hessian use the expanded indicator design,
+    # which is a binomial GLM for the indicators.
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    model = gee.OrdinalGEE(endog, exog, groups)
+    # Fixed parameters away from the estimating-equation root.
+    params = np.linspace(-1, 1, model.exog.shape[1])
+    glm = sm_glm.GLM(model.endog, model.exog, family=families.Binomial())
+
+    assert_allclose(
+        model.score(params, scale=1.0), glm.score(params, scale=1.0), rtol=1e-10
+    )
+    assert_allclose(
+        model.hessian(params, scale=1.0),
+        glm.hessian(params, scale=1.0),
+        rtol=1e-10,
+    )
+
+
+def test_ordinal_predict_validation():
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    model = gee.OrdinalGEE(endog, exog, groups)
+    params = np.zeros(model.exog.shape[1])
+
+    with pytest.raises(ValueError, match="exposure"):
+        model.predict(params, exposure=1.0)
+    with pytest.raises(ValueError, match="which"):
+        model.predict(params, which="invalid")
+    with pytest.raises(ValueError, match="params"):
+        model.predict(params[:-1], exog=exog)
+    with pytest.raises(ValueError, match="exog"):
+        model.predict(params, exog=np.zeros((2, 2, 2)))
+    with pytest.raises(ValueError, match="offset"):
+        model.predict(params, exog=exog[:2], offset=np.ones(3))
+    with pytest.raises(ValueError, match="offset"):
+        model.predict(params, exog=exog[:2], offset=np.ones((2, 1)))
+
+
+def test_ordinal_predict_nonmonotone_warns():
+    endog = np.repeat(np.arange(3), 2)
+    exog = np.zeros((len(endog), 1))
+    model = gee.OrdinalGEE(endog, exog, np.arange(len(endog)))
+
+    with pytest.warns(ValueWarning, match="not monotone"):
+        probs = model.predict(np.array([0.0, 1.0, 0.0]))
+    assert probs.min() < 0
+
+
+@pytest.mark.parametrize("distr", ["logit", "probit"])
+def test_ordinal_predict_ordered_model_parameterization(distr):
+    # OrderedModel uses P(Y <= c_j) = F(cut_j - x'b), as do R's MASS::polr
+    # and Stata's ologit. With a symmetric link the same probabilities
+    # follow from OrdinalGEE's P(Y > c_j) = F(a_j + x'b) with a_j = -cut_j.
+    from statsmodels.genmod.families import links
+    from statsmodels.miscmodels.ordinal_model import OrderedModel
+
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    res_om = OrderedModel(endog, exog, distr=distr).fit(
+        method="bfgs", disp=False, maxiter=2000
+    )
+    k = exog.shape[1]
+    cuts = res_om.model.transform_threshold_params(res_om.params)[1:-1]
+    params = np.concatenate((-cuts, res_om.params[:k]))
+
+    link = links.Logit() if distr == "logit" else links.Probit()
+    model = gee.OrdinalGEE(
+        endog, exog, groups, family=families.Binomial(link=link)
+    )
+    assert_allclose(model.predict(params), res_om.predict(), rtol=1e-6)
+
+
+# Marginal effects are on the expanded indicator scale and must not change
+# when predict returns category probabilities. The reference values were
+# computed with statsmodels at commit 570b8bff3, before predict was added.
+@pytest.mark.parametrize(
+    "method, expected",
+    [
+        (
+            "dydx",
+            [
+                0.14862522, 0.0029581245, -0.0542139791, -0.0024652284,
+                0.0041138488, 0.1608805275, 0.0024534419, -0.1499222103,
+            ],
+        ),
+        (
+            "eyex",
+            [
+                0.1220519861, 0.0034883762, -0.0717300835, -0.000878466,
+                0.0031423889, -0.3461472695, -0.0011583129, -0.3099440462,
+            ],
+        ),
+        (
+            "eydx",
+            [
+                0.493963512, 0.0098314781, -0.1801829293, -0.0081933124,
+                0.0136725867, 0.5346946527, 0.0081541394, -0.4982741256,
+            ],
+        ),
+    ],
+)
+def test_ordinal_margeff_unchanged(method, expected):
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    result = gee.OrdinalGEE(
+        endog,
+        exog,
+        groups,
+        family=families.Binomial(),
+        cov_struct=cov_struct.GlobalOddsRatio("ordinal"),
+    ).fit()
+    marg = result.get_margeff(method=method)
+    assert_allclose(marg.margeff, expected, rtol=1e-7)
+
+
+# Reference values from statsmodels at commit 570b8bff3, first three rows.
+@pytest.mark.parametrize(
+    "effect, expected",
+    [
+        (
+            "dummy",
+            [
+                [0.1214462923, -0.2252436301, 0.0320880208],
+                [0.1177451623, -0.2215425002, 0.0291755559],
+                [0.1241451392, -0.2269552296, 0.0320880208],
+            ],
+        ),
+        (
+            "count",
+            [
+                [0.1232743648, -0.2078699871, 0.0058260337],
+                [0.1106674663, -0.1866117487, 0.0052303011],
+                [0.1215286595, -0.2049263115, 0.0057435423],
+            ],
+        ),
+    ],
+)
+def test_ordinal_discrete_margeff_unchanged(effect, expected):
+    rng = np.random.default_rng(3)
+    n = 120
+    endog = rng.integers(0, 3, n)
+    groups = np.arange(n)
+    if effect == "dummy":
+        exog = rng.integers(0, 2, n)[:, None]
+    else:
+        exog = rng.poisson(2, n)[:, None]
+    result = gee.OrdinalGEE(endog, exog, groups).fit()
+
+    # at="all" avoids the separate offset limitation in delta-method SEs.
+    marg = result.get_margeff(at="all", **{effect: True})
+    assert_allclose(marg.margeff[:3], expected, rtol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda res: res.model.get_distribution(res.params),
+        lambda res: res.get_distribution(),
+        lambda res: res.get_prediction(),
+    ],
+    ids=["model.get_distribution", "get_distribution", "get_prediction"],
+)
+def test_ordinal_unsupported_methods(call):
+    endog, exog, groups = load_data("gee_ordinal_1.csv", icept=False)
+    result = gee.OrdinalGEE(endog, exog, groups).fit()
+    with pytest.raises(NotImplementedError, match="not defined for OrdinalGEE"):
         call(result)
 
 
