@@ -38,6 +38,20 @@ Several notebook examples of the use of GEE can be found on the Wiki:
 `Wiki notebooks for GEE <https://github.com/statsmodels/statsmodels/wiki/Examples#generalized-estimating-equations-gee>`_
 
 
+Nominal Response Prediction
+---------------------------
+
+``NominalGEE.predict`` returns one probability per response category. Columns
+follow the sorted response values, with the largest (reference) category last.
+Use ``which="linear"`` to return the linear predictors for the non-reference
+categories instead.
+
+.. autosummary::
+   :toctree: generated/
+
+   NominalGEE.predict
+
+
 References
 ^^^^^^^^^^
 

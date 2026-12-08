@@ -67,7 +67,7 @@ from statsmodels.graphics._regressionplots_doc import (
 
 # used for wrapper:
 import statsmodels.regression.linear_model as lm
-from statsmodels.tools._decorators import cache_readonly
+from statsmodels.tools._decorators import cache_readonly, cached_data
 from statsmodels.tools.docstring_helpers import Appender, Substitution
 from statsmodels.tools.sm_exceptions import (
     ConvergenceWarning,
@@ -78,7 +78,7 @@ from statsmodels.tools.sm_exceptions import (
     SpecificationWarning,
     ValueWarning,
 )
-from statsmodels.tools.validation import is_float_like
+from statsmodels.tools.validation import array_like, is_float_like, string_like
 
 
 class ParameterConstraint:
@@ -596,6 +596,48 @@ def _check_args(endog, exog, groups, time, offset, exposure):
         raise ValueError("'exposure' and 'endog' should have the same size")
 
 
+class _ExpandedScaleModel:
+    """
+    View of a GEE model whose ``predict`` is ``GLM.predict``.
+
+    ``NominalGEE`` and ``OrdinalGEE`` override ``predict`` to return category
+    probabilities. Methods inherited from ``GLM``, the fitted values and the
+    marginal effects need the mean of the expanded indicator design instead.
+    For other GEE models the view behaves like the model itself.
+    """
+
+    def __init__(self, model):
+        self._model = model
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+    def predict(self, params, exog=None, *args, **kwargs):
+        return GLM.predict(self._model, params, exog, *args, **kwargs)
+
+
+def _drop_missing_orig(model, ncut):
+    """
+    Drop the original rows whose expanded rows were removed as missing.
+
+    The expanded design has ``ncut`` consecutive rows for each original row.
+    """
+    nan_idx = getattr(model.data, "missing_row_idx", None)
+    if nan_idx is None or len(nan_idx) == 0:
+        return
+    keep = np.ones(len(model.exog_orig), dtype=bool)
+    keep[np.unique(np.asarray(nan_idx) // ncut)] = False
+    for name in ("exog_orig", "offset_orig"):
+        value = getattr(model, name)
+        if value is None:
+            continue
+        if isinstance(value, (pd.Series, pd.DataFrame)):
+            value = value.iloc[keep]
+        else:
+            value = np.asarray(value)[keep]
+        setattr(model, name, value)
+
+
 class GEE(GLM):
 
     __doc__ = (
@@ -1099,6 +1141,22 @@ class GEE(GLM):
         # 1 - chi2.cdf(score_statistic, score_df) loses the upper tail
         score_pvalue = chi2.sf(score_statistic, score_df)
         return {"statistic": score_statistic, "df": score_df, "p-value": score_pvalue}
+
+    def _results_classes(self):
+        """Return the results class and its wrapper for this model."""
+        return GEEResults, GEEResultsWrapper
+
+    def score_factor(self, params, scale=None):
+        return GLM.score_factor(_ExpandedScaleModel(self), params, scale=scale)
+
+    score_factor.__doc__ = GLM.score_factor.__doc__
+
+    def hessian_factor(self, params, scale=None, observed=True):
+        return GLM.hessian_factor(
+            _ExpandedScaleModel(self), params, scale=scale, observed=observed
+        )
+
+    hessian_factor.__doc__ = GLM.hessian_factor.__doc__
 
     def estimate_scale(self):
         """
@@ -1904,12 +1962,13 @@ class GEE(GLM):
         res_kwds = dict(cov_type="robust", cov_robust=cov)
 
         scale = self.estimate_scale()
-        rslt = GEEResults(
+        results_class, wrapper_class = self._results_classes()
+        rslt = results_class(
             self, mean_params, cov, scale, regularized=True, attr_kwds=res_kwds
         )
         rslt.fit_history = fit_history
 
-        return GEEResultsWrapper(rslt)
+        return wrapper_class(rslt)
 
     def _handle_constraint(self, mean_params, bcov):
         """
@@ -2024,18 +2083,19 @@ class GEE(GLM):
             offset_exposure = self._offset_exposure
 
         margeff = self.mean_deriv_exog(exog, params, offset_exposure)
+        mean_model = _ExpandedScaleModel(self)
 
         if "ex" in transform:
             margeff *= exog
         if "ey" in transform:
-            margeff /= self.predict(params, exog)[:, None]
+            margeff /= mean_model.predict(params, exog)[:, None]
         if count_idx is not None:
             from statsmodels.discrete.discrete_margins import (
                 _get_count_effects,
             )
 
             margeff = _get_count_effects(
-                margeff, exog, count_idx, transform, self, params
+                margeff, exog, count_idx, transform, mean_model, params
             )
         if dummy_idx is not None:
             from statsmodels.discrete.discrete_margins import (
@@ -2043,7 +2103,7 @@ class GEE(GLM):
             )
 
             margeff = _get_dummy_effects(
-                margeff, exog, dummy_idx, transform, self, params
+                margeff, exog, dummy_idx, transform, mean_model, params
             )
         return margeff
 
@@ -2212,6 +2272,16 @@ class GEEResults(GLMResults):
                 "cov_type in argument is different from "
                 "already attached cov_type"
             )
+
+    @cached_data
+    def mu(self):
+        """
+        The estimated mean of the expanded indicator design.
+
+        For ``NominalGEE`` and ``OrdinalGEE`` this differs from ``predict``,
+        which returns category probabilities.
+        """
+        return _ExpandedScaleModel(self.model).predict(self.params)
 
     @cache_readonly
     def resid(self):
@@ -3171,6 +3241,9 @@ class NominalGEE(GEE):
             dep_data,
             constraint,
         )
+        if kwargs.get("model_spec") is not None:
+            self.model_spec = kwargs["model_spec"]
+        _drop_missing_orig(self, self.ncut)
 
     def _starting_params(self):
         exposure = getattr(self, "exposure", None)
@@ -3258,6 +3331,106 @@ class NominalGEE(GEE):
             endog_out = pd.Series(endog_out, name=self.endog_orig.name)
 
         return endog_out, exog_out, groups_out, time_out, offset_out
+
+    def predict(self, params, exog=None, exposure=None, offset=None, which="mean"):
+        """
+        Return predicted category probabilities or linear predictors.
+
+        Parameters
+        ----------
+        params : array_like
+            Parameters of a nominal GEE model, with one block of coefficients
+            per non-reference category.
+        exog : array_like, optional
+            Design matrix in the original ``(nobs, k)`` form used to fit the
+            model. If None, the original design matrix is used.
+        exposure : array_like, optional
+            Not supported; accepted only for signature compatibility with
+            ``GLM.predict``. Passing a non-None value raises ``ValueError``.
+        offset : array_like, optional
+            Offset values. If None and ``exog`` is None, the model offset is
+            used. If None and ``exog`` is provided, zero is used.
+        which : {"mean", "linear"}, optional
+            The statistic to predict. The default is "mean". "mean" returns
+            category probabilities with shape ``(nobs, ncat)``. "linear"
+            returns linear predictors with shape ``(nobs, ncat - 1)``.
+
+        Returns
+        -------
+        ndarray
+            Predicted category probabilities or linear predictors.
+
+        Notes
+        -----
+        Probability columns are ordered by ``endog_values``. The reference
+        category, which is the largest response value, is the last column.
+        Any ``offset`` provided here takes precedence over the model offset.
+        If ``exog`` is provided, the model offset is ignored.
+
+        .. versionadded:: 0.16.0
+        """
+        which = string_like(which, "which", options=("mean", "linear"), lower=False)
+        if exposure is not None:
+            raise ValueError("exposure is not supported for NominalGEE")
+        if exog is None:
+            exog = self.exog_orig
+            if offset is None:
+                offset = self.offset_orig
+
+        exog = array_like(exog, "exog", ndim=2)
+        params = array_like(
+            params, "params", ndim=1, shape=(self.ncut * exog.shape[1],)
+        )
+        offset = array_like(offset, "offset", maxdim=1, mindim=0, optional=True)
+
+        params_m = params.reshape(self.ncut, exog.shape[1])
+        lin_pred = np.dot(exog, params_m.T)
+        if offset is not None:
+            if offset.ndim == 1:
+                if len(offset) != len(exog):
+                    raise ValueError("offset must have one value per observation")
+                offset = offset[:, None]
+            lin_pred = lin_pred + offset
+
+        if which == "linear":
+            return lin_pred
+
+        lpr_max = np.maximum(np.max(lin_pred, axis=1, keepdims=True), 0.0)
+        e_lpr = np.exp(lin_pred - lpr_max)
+        ref_exp = np.exp(-lpr_max)
+        denom = e_lpr.sum(axis=1, keepdims=True) + ref_exp
+        probs = e_lpr / denom
+        ref_prob = ref_exp / denom
+        return np.concatenate((probs, ref_prob), axis=1)
+
+    def get_distribution(self, *args, **kwargs):
+        """
+        Not implemented for NominalGEE.
+
+        Parameters
+        ----------
+        *args
+            Ignored.
+        **kwargs
+            Ignored.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. A scipy distribution for a binary response cannot
+            represent the category probabilities returned by ``predict``.
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           Raises ``NotImplementedError``. The method inherited from ``GLM``
+           does not apply to a nominal response.
+        """
+        raise NotImplementedError("get_distribution is not defined for NominalGEE")
+
+    def _results_classes(self):
+        return NominalGEEResults, NominalGEEResultsWrapper
 
     def mean_deriv(self, exog, lin_pred):
         """
@@ -3417,6 +3590,63 @@ class NominalGEEResults(GEEResults):
         "This class summarizes the fit of a marginal regression model "
         "for a nominal response using GEE.\n" + _gee_results_doc
     )
+
+    def get_distribution(self, *args, **kwargs):
+        """
+        Not implemented for NominalGEE.
+
+        Parameters
+        ----------
+        *args
+            Ignored.
+        **kwargs
+            Ignored.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. A scipy distribution for a binary response cannot
+            represent the category probabilities returned by ``predict``.
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           Raises ``NotImplementedError``. The method inherited from ``GLM``
+           does not apply to a nominal response.
+        """
+        raise NotImplementedError("get_distribution is not defined for NominalGEE")
+
+    def get_prediction(self, *args, **kwargs):
+        """
+        Not implemented for NominalGEE.
+
+        Use ``predict`` for the predicted category probabilities.
+
+        Parameters
+        ----------
+        *args
+            Ignored.
+        **kwargs
+            Ignored.
+
+        Raises
+        ------
+        NotImplementedError
+            Always. Standard errors for the category probabilities are not
+            available.
+
+        Notes
+        -----
+        .. versionchanged:: 0.16.0
+
+           Raises ``NotImplementedError``. The method inherited from ``GLM``
+           does not apply to a nominal response.
+        """
+        raise NotImplementedError(
+            "get_prediction is not defined for NominalGEE, use predict for "
+            "the category probabilities"
+        )
 
     def plot_distribution(self, ax=None, exog_values=None):
         """

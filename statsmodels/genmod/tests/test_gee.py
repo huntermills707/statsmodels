@@ -116,6 +116,252 @@ def test_nominal_matches_mnlogit():
     assert_allclose(result.cov_params(), res_mnl.cov_params(), rtol=1e-6)
 
 
+def test_nominal_predict():
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    model = gee.NominalGEE(endog, exog, groups)
+    result = model.fit()
+
+    probs = result.predict()
+    assert probs.shape == (len(endog), len(model.endog_values))
+    assert_allclose(probs.sum(axis=1), 1, rtol=1e-12, atol=0)
+
+    # With the default working covariance, NominalGEE solves the
+    # multinomial logit score equations.
+    mn_probs = discrete.MNLogit(endog, exog).fit(disp=False).predict()
+    assert_allclose(probs, mn_probs, rtol=1e-6, atol=0)
+
+    # Reference values from R nnet::multinom, rounded to eight decimals:
+    # Z <- read.csv("results/gee_nominal_1.csv", header=FALSE)
+    # fit <- multinom(factor(Z[, 2]) ~ 0 + Z[, 3] + Z[, 4])
+    # round(fitted(fit)[1:5, ], 8)
+    expected = np.array(
+        [
+            [0.71795494, 0.04700443, 0.23504063],
+            [0.54850664, 0.12290040, 0.32859296],
+            [0.84242458, 0.01449717, 0.14307825],
+            [0.66557818, 0.06641705, 0.26800477],
+            [0.53957468, 0.12799741, 0.33242791],
+        ]
+    )
+    assert_allclose(probs[:5], expected, rtol=1e-6, atol=1e-8)
+
+    linpred = result.predict(which="linear")
+    params_m = np.asarray(result.params).reshape(model.ncut, exog.shape[1])
+    assert_allclose(linpred, np.dot(exog, params_m.T), rtol=1e-12, atol=0)
+
+    # The model-level override must not change expanded-scale fitted values.
+    legacy = gee._MultinomialLogit(model.ncut).inverse(linpred.ravel())
+    assert_allclose(legacy, probs[:, :-1].ravel(), rtol=1e-12, atol=0)
+    assert_allclose(legacy, result._results.fittedvalues, rtol=1e-12, atol=0)
+
+
+def test_nominal_predict_offset():
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    rng = np.random.default_rng(34234)
+    offset = rng.normal(size=len(endog))
+    model = gee.NominalGEE(
+        endog,
+        exog,
+        groups,
+        offset=offset,
+        cov_struct=cov_struct.Independence(),
+    )
+    result = model.fit()
+
+    new_exog = exog[:5]
+    new_offset = rng.normal(size=5)
+    params_m = np.asarray(result.params).reshape(model.ncut, exog.shape[1])
+    eta = np.dot(new_exog, params_m.T) + new_offset[:, None]
+    eta = np.column_stack((eta, np.zeros(len(new_exog))))
+    eta -= eta.max(axis=1, keepdims=True)
+    expected = np.exp(eta)
+    expected /= expected.sum(axis=1, keepdims=True)
+    predicted = result.predict(exog=new_exog, offset=new_offset)
+    assert_allclose(predicted, expected, rtol=1e-12, atol=0)
+    assert_allclose(
+        result.predict(offset=offset),
+        result.predict(exog=exog, offset=offset),
+        rtol=1e-12,
+        atol=0,
+    )
+
+    # New exog ignores the fitted offset unless one is explicitly provided.
+    without_offset = result.predict(exog=new_exog)
+    assert not np.allclose(without_offset, predicted, rtol=1e-12, atol=0)
+
+    scalar_offset = result.predict(exog=new_exog, offset=new_offset[0])
+    expected_scalar = result.predict(
+        exog=new_exog, offset=np.full(len(new_exog), new_offset[0])
+    )
+    assert_allclose(scalar_offset, expected_scalar, rtol=1e-12, atol=0)
+
+
+def test_nominal_predict_formula():
+    rng = np.random.default_rng(434)
+    n = 60
+    data = pd.DataFrame(
+        {
+            "y": rng.integers(0, 3, n),
+            "x1": rng.normal(size=n),
+            "x2": rng.normal(size=n),
+        }
+    )
+    model = gee.NominalGEE.from_formula(
+        "y ~ 0 + x1 + x2",
+        np.arange(n),
+        data=data,
+        cov_struct=cov_struct.Independence(),
+    )
+    result = model.fit()
+    new_data = data[["x1", "x2"]].iloc[:5]
+
+    from_formula = result.predict(exog=new_data)
+    from_array = result.predict(exog=np.asarray(new_data), transform=False)
+    assert_allclose(from_formula, from_array, rtol=1e-12, atol=0)
+    assert_allclose(from_formula, result.predict()[:5], rtol=1e-12, atol=0)
+
+
+def test_nominal_predict_missing_drop():
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    exog_nan = exog.copy()
+    exog_nan[3, 0] = np.nan
+    result = gee.NominalGEE(
+        endog,
+        exog_nan,
+        groups,
+        missing="drop",
+        cov_struct=cov_struct.Independence(),
+    ).fit()
+
+    keep = np.arange(len(endog)) != 3
+    expected = gee.NominalGEE(
+        endog[keep],
+        exog[keep],
+        groups[keep],
+        cov_struct=cov_struct.Independence(),
+    ).fit()
+
+    assert_allclose(result.params, expected.params, rtol=1e-10)
+    assert_allclose(result.resid, expected.resid, rtol=1e-8)
+    assert_allclose(result.predict(), expected.predict(), rtol=1e-8)
+
+
+def test_nominal_fit_regularized_expanded_scale():
+    # fit_regularized returns a generic GEEResults, whose fitted values must
+    # stay on the expanded indicator scale.
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    model = gee.NominalGEE(endog, exog, groups)
+    result = model.fit_regularized(0.01)
+
+    probs = model.predict(result.params)
+    expected = probs[:, :-1].ravel()
+    assert_allclose(result.fittedvalues, expected, rtol=1e-12)
+    assert_allclose(result.resid, model.endog - expected, rtol=1e-12)
+
+    assert isinstance(result._results, gee.NominalGEEResults)
+    with pytest.raises(NotImplementedError, match="not defined for NominalGEE"):
+        result.get_distribution()
+
+
+def test_nominal_predict_validation():
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    model = gee.NominalGEE(endog, exog, groups)
+    params = np.zeros(model.exog.shape[1])
+
+    with pytest.raises(ValueError, match="exposure"):
+        model.predict(params, exposure=1.0)
+    with pytest.raises(ValueError, match="which"):
+        model.predict(params, which="invalid")
+    with pytest.raises(ValueError, match="params"):
+        model.predict(params[:-1], exog=exog)
+    with pytest.raises(ValueError, match="exog"):
+        model.predict(params, exog=np.zeros((2, 2, 2)))
+    with pytest.raises(ValueError, match="offset"):
+        model.predict(params, exog=exog[:2], offset=np.ones(3))
+    with pytest.raises(ValueError, match="offset"):
+        model.predict(params, exog=exog[:2], offset=np.ones((2, 1)))
+
+
+# Marginal effects are on the expanded indicator scale and must not change
+# when predict returns category probabilities. The reference values were
+# computed with statsmodels before predict was added.
+@pytest.mark.parametrize(
+    "method, expected",
+    [
+        ("dydx", [0.0490420884, 0.0497243205, -0.0569444929, -0.0289445992]),
+        ("eyex", [0.1084179269, -0.0546298822, -0.3831978722, -0.0370505057]),
+        ("eydx", [0.1084179269, 0.1099261454, -0.3831978722, -0.1947775499]),
+    ],
+)
+def test_nominal_margeff_unchanged(method, expected):
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    result = gee.NominalGEE(
+        endog, exog, groups, cov_struct=cov_struct.Independence()
+    ).fit()
+    marg = result.get_margeff(method=method)
+    assert_allclose(marg.margeff, expected, rtol=1e-7)
+
+
+# Reference values from statsmodels before predict was added, first three
+# rows. Exact zeros come from the block structure of the expanded design, so they
+# need an absolute tolerance.
+@pytest.mark.parametrize(
+    "effect, expected",
+    [
+        (
+            "dummy",
+            [
+                [0.0190768792, -0.0136959111, -0.0099528965, 0.0505050505],
+                [0.0304700154, -0.0148868599, -0.0139962608, 0.0404040404],
+                [0.0281680345, -0.0182491404, -0.0143203044, 0.0517564696],
+            ],
+        ),
+        (
+            "count",
+            [
+                [0.0623900312, -0.0044719322, 0.0, -0.0159516619],
+                [0.0, -0.0047926393, 0.1083068257, -0.0170956439],
+                [0.0638834681, -0.0054593468, 0.0, -0.0194653132],
+            ],
+        ),
+    ],
+)
+def test_nominal_discrete_margeff_unchanged(effect, expected):
+    rng = np.random.default_rng(3)
+    n = 120
+    endog = rng.integers(0, 3, n)
+    groups = np.arange(n)
+    if effect == "dummy":
+        exog = np.column_stack((np.ones(n), rng.integers(0, 2, n)))
+    else:
+        exog = np.column_stack((np.ones(n), rng.poisson(2, n)))
+    result = gee.NominalGEE(
+        endog, exog, groups, cov_struct=cov_struct.Independence()
+    ).fit()
+
+    # at="all" avoids the separate offset limitation in delta-method SEs.
+    marg = result.get_margeff(at="all", **{effect: True})
+    assert_allclose(marg.margeff[:3], expected, rtol=1e-7, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda res: res.model.get_distribution(res.params),
+        lambda res: res.get_distribution(),
+        lambda res: res.get_prediction(),
+    ],
+    ids=["model.get_distribution", "get_distribution", "get_prediction"],
+)
+def test_nominal_unsupported_methods(call):
+    endog, exog, groups = load_data("gee_nominal_1.csv", icept=False)
+    result = gee.NominalGEE(
+        endog, exog, groups, cov_struct=cov_struct.Independence()
+    ).fit()
+    with pytest.raises(NotImplementedError, match="not defined for NominalGEE"):
+        call(result)
+
+
 class TestGEE:
 
     def test_margins_gaussian(self):
